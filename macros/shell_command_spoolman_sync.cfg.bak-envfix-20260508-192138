@@ -1,0 +1,4 @@
+[gcode_shell_command spoolman_sync]
+command: SPOOLMAN_SERVER=http://100.100.10.1:7912 /usr/bin/python3 /home/pi/printer_data/scripts/spoolman_sync.py
+timeout: 30.
+verbose: True
