@@ -1,0 +1,17 @@
+[Unit]
+Description=Auto-sync Spoolman->Klipper at print start
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+Environment=MOONRAKER=http://127.0.0.1:7125
+Environment=SPOOLMAN_SYNC_POLL_S=1.0
+ExecStart=/usr/bin/python3 /home/pi/printer_data/scripts/spoolman_sync_daemon.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

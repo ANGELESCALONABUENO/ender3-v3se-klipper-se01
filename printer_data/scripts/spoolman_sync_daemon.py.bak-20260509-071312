@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Auto-sync Spoolman -> Klipper at print start.
+
+Why this exists:
+- This Klipper build doesn't support RUN_SHELL_COMMAND.
+- This Moonraker build doesn't expose a remote method/HTTP endpoint to run
+  [shell_command] from Klipper macros.
+
+So we run a lightweight host-side daemon that watches Moonraker job state and
+invokes spoolman_sync.py exactly once per print start.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+import urllib.request
+import urllib.error
+import urllib.parse
+
+LOG_PATH = "/home/pi/printer_data/logs/spoolman_sync_daemon.log"
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}\n"
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass
+
+
+def http_json(url: str, timeout_s: float = 5.0) -> dict:
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        raw = resp.read().decode("utf-8")
+    return json.loads(raw) if raw else {}
+
+
+def http_json_params(base_url: str, params: dict[str, str], timeout_s: float = 5.0) -> dict:
+    qs = urllib.parse.urlencode(params)
+    url = f"{base_url}?{qs}" if qs else base_url
+    return http_json(url, timeout_s=timeout_s)
+
+
+def run_sync() -> tuple[int, str, str]:
+    cmd = ["/usr/bin/python3", "/home/pi/printer_data/scripts/spoolman_sync.py"]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+
+def main() -> int:
+    moonraker = os.environ.get("MOONRAKER", "http://127.0.0.1:7125").rstrip("/")
+    poll_s = float(os.environ.get("SPOOLMAN_SYNC_POLL_S", "1.0"))
+
+    log(f"start moonraker={moonraker} poll_s={poll_s}")
+
+    last_state: str | None = None
+    last_filename: str | None = None
+    synced_for_key: str | None = None
+
+    while True:
+        try:
+            info = http_json(f"{moonraker}/printer/info", timeout_s=5.0)
+            state = (info.get("result") or {}).get("state") or ""
+
+            ps = http_json_params(
+                f"{moonraker}/printer/objects/query",
+                {"print_stats": "state,filename"},
+                timeout_s=5.0,
+            )
+            ps_obj = ((ps.get("result") or {}).get("status") or {}).get("print_stats") or {}
+            job_state = ps_obj.get("state") or ""
+            filename = ps_obj.get("filename") or ""
+
+            # Use a key that changes per job to avoid repeating.
+            key = f"{job_state}|{filename}" if filename else job_state
+
+            if job_state == "printing":
+                # Trigger only once per (printing, filename)
+                if synced_for_key != key:
+                    log(f"detected print start job_state={job_state} filename={filename!r}")
+                    rc, out, err = run_sync()
+                    log(f"sync rc={rc} out={out!r} err={err!r}")
+                    synced_for_key = key
+            else:
+                # Reset when leaving printing
+                synced_for_key = None
+
+            # Debug mínimo cuando hay cambios (para no spamear el log)
+            if job_state != last_state or filename != last_filename:
+                log(f"job_state={job_state!r} filename={filename!r} moonraker_state={state!r}")
+
+            last_state = state
+            last_filename = filename
+        except urllib.error.HTTPError as e:
+            log(f"http error: {e.code} {e.reason}")
+        except Exception as e:
+            log(f"error: {e!r}")
+
+        time.sleep(poll_s)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

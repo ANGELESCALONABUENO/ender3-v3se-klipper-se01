@@ -1,0 +1,1360 @@
+===== Config file =====
+[virtual_sdcard]
+path = /home/pi/printer_data/gcodes
+on_error_gcode = CANCEL_PRINT
+
+[pause_resume]
+recover_velocity = 25
+
+[display_status]
+
+[respond]
+
+[gcode_macro CANCEL_PRINT]
+description = Cancel the actual running print
+rename_existing = CANCEL_PRINT_BASE
+gcode = 
+	
+	{% set client = printer['gcode_macro _CLIENT_VARIABLE']|default({}) %}
+	{% set allow_park = client.park_at_cancel|default(false)|lower == 'true' %}
+	{% set retract = client.cancel_retract|default(5.0)|abs %}
+	
+	{% set park_x = "" if (client.park_at_cancel_x|default(none) is none)
+	else "X=" ~ client.park_at_cancel_x %}
+	{% set park_y = "" if (client.park_at_cancel_y|default(none) is none)
+	else "Y=" ~ client.park_at_cancel_y %}
+	{% set custom_park = park_x|length > 0 or park_y|length > 0 %}
+	
+	
+	{% if printer['gcode_macro RESUME'].restore_idle_timeout > 0 %}
+	SET_IDLE_TIMEOUT TIMEOUT={printer['gcode_macro RESUME'].restore_idle_timeout}
+	{% endif %}
+	{% if (custom_park or not printer.pause_resume.is_paused) and allow_park %} _TOOLHEAD_PARK_PAUSE_CANCEL {park_x} {park_y} {% endif %}
+	_CLIENT_RETRACT LENGTH={retract}
+	TURN_OFF_HEATERS
+	M106 S0
+	{client.user_cancel_macro|default("")}
+	SET_GCODE_VARIABLE MACRO=RESUME VARIABLE=idle_state VALUE=False
+	
+	SET_PAUSE_NEXT_LAYER ENABLE=0
+	SET_PAUSE_AT_LAYER ENABLE=0 LAYER=0
+	CANCEL_PRINT_BASE
+
+[gcode_macro PAUSE]
+description = Pause the actual running print
+rename_existing = PAUSE_BASE
+gcode = 
+	
+	{% set client = printer['gcode_macro _CLIENT_VARIABLE']|default({}) %}
+	{% set idle_timeout = client.idle_timeout|default(0) %}
+	{% set temp = printer[printer.toolhead.extruder].target if printer.toolhead.extruder != '' else 0 %}
+	{% set restore = False if printer.toolhead.extruder == ''
+	else True  if params.RESTORE|default(1)|int == 1 else False %}
+	
+	SET_GCODE_VARIABLE MACRO=RESUME VARIABLE=last_extruder_temp VALUE="{{'restore': restore, 'temp': temp}}"
+	
+	{% if idle_timeout > 0 %}
+	SET_GCODE_VARIABLE MACRO=RESUME VARIABLE=restore_idle_timeout VALUE={printer.configfile.settings.idle_timeout.timeout}
+	SET_IDLE_TIMEOUT TIMEOUT={idle_timeout}
+	{% endif %}
+	PAUSE_BASE
+	{client.user_pause_macro|default("")}
+	_TOOLHEAD_PARK_PAUSE_CANCEL {rawparams}
+
+[gcode_macro RESUME]
+description = Resume the actual running print
+rename_existing = RESUME_BASE
+variable_last_extruder_temp = {'restore': False, 'temp': 0}
+variable_restore_idle_timeout = 0
+variable_idle_state = False
+gcode = 
+	
+	{% set client = printer['gcode_macro _CLIENT_VARIABLE']|default({}) %}
+	{% set velocity = printer.configfile.settings.pause_resume.recover_velocity %}
+	{% set sp_move = client.speed_move|default(velocity) %}
+	{% set runout_resume = True if client.runout_sensor|default("") == ""
+	else True if not printer[client.runout_sensor].enabled
+	else printer[client.runout_sensor].filament_detected %}
+	{% set can_extrude = True if printer.toolhead.extruder == ''
+	else printer[printer.toolhead.extruder].can_extrude %}
+	{% set do_resume = False %}
+	{% set prompt_txt = [] %}
+	
+	
+	{% if printer.idle_timeout.state|upper == "IDLE" or idle_state %}
+	SET_GCODE_VARIABLE MACRO=RESUME VARIABLE=idle_state VALUE=False
+	{% if last_extruder_temp.restore %}
+	
+	RESPOND TYPE=echo MSG='{"Restoring \"%s\" temperature to %3.1f\u00B0C, this may take some time" % (printer.toolhead.extruder, last_extruder_temp.temp) }'
+	M109 S{last_extruder_temp.temp}
+	{% set do_resume = True %}
+	{% elif can_extrude %}
+	{% set do_resume = True %}
+	{% else %}
+	RESPOND TYPE=error MSG='{"Resume aborted !!! \"%s\" not hot enough, please heat up again and press RESUME" % printer.toolhead.extruder}'
+	{% set _d = prompt_txt.append("\"%s\" not hot enough, please heat up again and press RESUME" % printer.toolhead.extruder) %}
+	{% endif %}
+	
+	{% elif can_extrude %}
+	{% set do_resume = True %}
+	{% else %}
+	RESPOND TYPE=error MSG='{"Resume aborted !!! \"%s\" not hot enough, please heat up again and press RESUME" % printer.toolhead.extruder}'
+	{% set _d = prompt_txt.append("\"%s\" not hot enough, please heat up again and press RESUME" % printer.toolhead.extruder) %}
+	{% endif %}
+	{% if runout_resume %}
+	{% if do_resume %}
+	{% if restore_idle_timeout > 0 %} SET_IDLE_TIMEOUT TIMEOUT={restore_idle_timeout} {% endif %}
+	{client.user_resume_macro|default("")}
+	_CLIENT_EXTRUDE
+	RESUME_BASE VELOCITY={params.VELOCITY|default(sp_move)}
+	{% endif %}
+	{% else %}
+	RESPOND TYPE=error MSG='{"Resume aborted !!! \"%s\" detects no filament, please load filament and press RESUME" % (client.runout_sensor.split(" "))[1]}'
+	{% set _d = prompt_txt.append("\"%s\" detects no filament, please load filament and press RESUME" % (client.runout_sensor.split(" "))[1]) %}
+	{% endif %}
+	
+	{% if not (runout_resume and do_resume) %}
+	RESPOND TYPE=command MSG="action:prompt_begin RESUME aborted !!!"
+	{% for element in prompt_txt %}
+	RESPOND TYPE=command MSG='{"action:prompt_text %s" % element}'
+	{% endfor %}
+	RESPOND TYPE=command MSG="action:prompt_footer_button Ok|RESPOND TYPE=command MSG=action:prompt_end|info"
+	RESPOND TYPE=command MSG="action:prompt_show"
+	{% endif %}
+
+[gcode_macro SET_PAUSE_NEXT_LAYER]
+description = Enable a pause if the next layer is reached
+gcode = 
+	{% set pause_next_layer = printer['gcode_macro SET_PRINT_STATS_INFO'].pause_next_layer %}
+	{% set ENABLE = params.ENABLE|default(1)|int != 0 %}
+	{% set MACRO = params.MACRO|default(pause_next_layer.call, True) %}
+	SET_GCODE_VARIABLE MACRO=SET_PRINT_STATS_INFO VARIABLE=pause_next_layer VALUE="{{ 'enable': ENABLE, 'call': MACRO }}"
+
+[gcode_macro SET_PAUSE_AT_LAYER]
+description = Enable/disable a pause if a given layer number is reached
+gcode = 
+	{% set pause_at_layer = printer['gcode_macro SET_PRINT_STATS_INFO'].pause_at_layer %}
+	{% set ENABLE = params.ENABLE|int != 0 if params.ENABLE is defined
+	else params.LAYER is defined %}
+	{% set LAYER = params.LAYER|default(pause_at_layer.layer)|int %}
+	{% set MACRO = params.MACRO|default(pause_at_layer.call, True) %}
+	SET_GCODE_VARIABLE MACRO=SET_PRINT_STATS_INFO VARIABLE=pause_at_layer VALUE="{{ 'enable': ENABLE, 'layer': LAYER, 'call': MACRO }}"
+
+[gcode_macro SET_PRINT_STATS_INFO]
+rename_existing = SET_PRINT_STATS_INFO_BASE
+description = Overwrite, to get pause_next_layer and pause_at_layer feature
+variable_pause_next_layer = { 'enable': False, 'call': "PAUSE" }
+variable_pause_at_layer = { 'enable': False, 'layer': 0, 'call': "PAUSE" }
+gcode = 
+	{% if pause_next_layer.enable %}
+	RESPOND TYPE=echo MSG='{"%s, forced by pause_next_layer" % pause_next_layer.call}'
+	{pause_next_layer.call}
+	SET_PAUSE_NEXT_LAYER ENABLE=0
+	{% elif pause_at_layer.enable and params.CURRENT_LAYER is defined and params.CURRENT_LAYER|int == pause_at_layer.layer %}
+	RESPOND TYPE=echo MSG='{"%s, forced by pause_at_layer [%d]" % (pause_at_layer.call, pause_at_layer.layer)}'
+	{pause_at_layer.call}
+	SET_PAUSE_AT_LAYER ENABLE=0
+	{% endif %}
+	SET_PRINT_STATS_INFO_BASE {rawparams}
+
+[gcode_macro _TOOLHEAD_PARK_PAUSE_CANCEL]
+description = Helper: park toolhead used in PAUSE and CANCEL_PRINT
+gcode = 
+	
+	{% set client = printer['gcode_macro _CLIENT_VARIABLE']|default({}) %}
+	{% set velocity = printer.configfile.settings.pause_resume.recover_velocity %}
+	{% set use_custom     = client.use_custom_pos|default(false)|lower == 'true' %}
+	{% set custom_park_x  = client.custom_park_x|default(0.0) %}
+	{% set custom_park_y  = client.custom_park_y|default(0.0) %}
+	{% set park_dz        = client.custom_park_dz|default(2.0)|abs %}
+	{% set sp_hop         = client.speed_hop|default(15) * 60 %}
+	{% set sp_move        = client.speed_move|default(velocity) * 60 %}
+	
+	{% set origin    = printer.gcode_move.homing_origin %}
+	{% set act       = printer.gcode_move.gcode_position %}
+	{% set max       = printer.toolhead.axis_maximum %}
+	{% set cone      = printer.toolhead.cone_start_z|default(max.z) %}
+	{% set round_bed = True if printer.configfile.settings.printer.kinematics is in ['delta','polar','rotary_delta','winch']
+	else False %}
+	
+	{% set z_min = params.Z_MIN|default(0)|float %}
+	{% set z_park = [[(act.z + park_dz), z_min]|max, (max.z - origin.z)]|min %}
+	{% set x_park = params.X       if params.X is defined
+	else custom_park_x  if use_custom
+	else 0.0            if round_bed
+	else (max.x - 5.0) %}
+	{% set y_park = params.Y       if params.Y is defined
+	else custom_park_y  if use_custom
+	else (max.y - 5.0)  if round_bed and z_park < cone
+	else 0.0            if round_bed
+	else (max.y - 5.0) %}
+	
+	_CLIENT_RETRACT
+	{% if "xyz" in printer.toolhead.homed_axes %}
+	G90
+	G1 Z{z_park} F{sp_hop}
+	G1 X{x_park} Y{y_park} F{sp_move}
+	{% if not printer.gcode_move.absolute_coordinates %} G91 {% endif %}
+	{% else %}
+	RESPOND TYPE=echo MSG='Printer not homed'
+	{% endif %}
+
+[gcode_macro _CLIENT_EXTRUDE]
+description = Extrudes, if the extruder is hot enough
+gcode = 
+	
+	{% set client = printer['gcode_macro _CLIENT_VARIABLE']|default({}) %}
+	{% set use_fw_retract = (client.use_fw_retract|default(false)|lower == 'true') and (printer.firmware_retraction is defined) %}
+	{% set length = params.LENGTH|default(client.unretract)|default(1.0)|float %}
+	{% set speed = params.SPEED|default(client.speed_unretract)|default(35) %}
+	{% set absolute_extrude = printer.gcode_move.absolute_extrude %}
+	
+	{% if printer.toolhead.extruder != '' %}
+	{% if printer[printer.toolhead.extruder].can_extrude %}
+	{% if use_fw_retract %}
+	{% if length < 0 %}
+	G10
+	{% else %}
+	G11
+	{% endif %}
+	{% else %}
+	M83
+	G1 E{length} F{(speed|float|abs) * 60}
+	{% if absolute_extrude %}
+	M82
+	{% endif %}
+	{% endif %}
+	{% else %}
+	RESPOND TYPE=echo MSG='{"\"%s\" not hot enough" % printer.toolhead.extruder}'
+	{% endif %}
+	{% endif %}
+
+[gcode_macro _CLIENT_RETRACT]
+description = Retracts, if the extruder is hot enough
+gcode = 
+	{% set client = printer['gcode_macro _CLIENT_VARIABLE']|default({}) %}
+	{% set length = params.LENGTH|default(client.retract)|default(1.0)|float %}
+	{% set speed = params.SPEED|default(client.speed_retract)|default(35) %}
+	
+	_CLIENT_EXTRUDE LENGTH=-{length|float|abs} SPEED={speed|float|abs}
+
+[gcode_macro _CLIENT_LINEAR_MOVE]
+description = Linear move with save and restore of the gcode state
+gcode = 
+	{% set x_move = "X" ~ params.X if params.X is defined else "" %}
+	{% set y_move = "Y" ~ params.Y if params.Y is defined else "" %}
+	{% set z_move = "Z" ~ params.Z if params.Z is defined else "" %}
+	{% set e_move = "E" ~ params.E if params.E is defined else "" %}
+	{% set rate = "F" ~ params.F if params.F is defined else "" %}
+	{% set ABSOLUTE = params.ABSOLUTE | default(0) | int != 0 %}
+	{% set ABSOLUTE_E = params.ABSOLUTE_E | default(0) | int != 0 %}
+	SAVE_GCODE_STATE NAME=_client_movement
+	{% if x_move or y_move or z_move %}
+	G9{ 0 if ABSOLUTE else 1 }
+	{% endif %}
+	{% if e_move %}
+	M8{ 2 if ABSOLUTE_E else 3 }
+	{% endif %}
+	G1 { x_move } { y_move } { z_move } { e_move } { rate }
+	RESTORE_GCODE_STATE NAME=_client_movement
+
+[gcode_macro MATERIAL_Z_OFFSET]
+description = Valores de ajuste Z por material
+variable_pla = 0.15
+variable_abs = -0.1
+variable_tpu = 0.10
+gcode = 
+	{ action_respond_info("MATERIAL_Z_OFFSET: PLA=" ~ pla ~ " ABS=" ~ abs ~ " TPU=" ~ tpu) }
+
+[gcode_macro APPLY_MATERIAL_Z_OFFSET]
+description = Aplica Z-offset desde Spoolman (fallback a tabla local PLA/ABS/TPU)
+gcode = 
+	{% set material_hint = params.MATERIAL|default(printer["gcode_macro MATERIAL_RUNTIME"].material_name|default(""))|string|upper %}
+	{% set sp_synced = printer["gcode_macro SPOOLMAN_ACTIVE"].synced|default(0)|int %}
+	{% set sp_delta = printer["gcode_macro SPOOLMAN_ACTIVE"].z_offset|default(999.0)|float %}
+	{% set has_spoolman_z = (sp_synced == 1 and sp_delta > -2.0 and sp_delta < 2.0) %}
+	{% set delta = 0.0 %}
+	{% set source = "local" %}
+	
+	{% if has_spoolman_z %}
+	{% set delta = sp_delta %}
+	{% set source = "Spoolman" %}
+	{% else %}
+	{% if "PLA" in material_hint %}
+	{% set delta = printer["gcode_macro MATERIAL_Z_OFFSET"].pla|float %}
+	{% elif "ABS" in material_hint %}
+	{% set delta = printer["gcode_macro MATERIAL_Z_OFFSET"].abs|float %}
+	{% elif "TPU" in material_hint %}
+	{% set delta = printer["gcode_macro MATERIAL_Z_OFFSET"].tpu|float %}
+	{% endif %}
+	{% endif %}
+	
+	
+	SET_GCODE_OFFSET Z=0 MOVE=0
+	
+	{% if delta != 0.0 %}
+	SET_GCODE_OFFSET Z_ADJUST={delta} MOVE=0
+	{% endif %}
+	{ action_respond_info("Z_OFFSET aplicado (" ~ source ~ "): " ~ ("%+.3f" % delta)) }
+
+[gcode_macro DESTRABAR_BLTOUCH]
+description = Destrabe de BLTouch/CRTouch con calor + vibracion controlada en eje X
+gcode = 
+	{% set target = params.TARGET|default(200)|float %}
+	{% set cycles = params.CYCLES|default(40)|int %}
+	{% set amp = params.AMP|default(8.0)|float %}
+	{% set feed = params.FEED|default(900)|float %}
+	
+	{% set x_min = printer.toolhead.axis_minimum.x|float %}
+	{% set x_max = printer.toolhead.axis_maximum.x|float %}
+	{% set x_safe_left = x_min + 10.0 %}
+	{% set x_safe_right = x_max - 10.0 %}
+	{% set max_amp = (x_safe_right - x_safe_left) / 2.0 %}
+	{% set amp = [amp, max_amp]|min %}
+	
+	{% if amp < 1.0 %}
+	{ action_respond_info("DESTRABAR_BLTOUCH cancelado: rango X disponible demasiado corto") }
+	{% else %}
+	{ action_respond_info("DESTRABAR_BLTOUCH: objetivo hotend=" ~ target ~ "C, fan=100%, ciclos=" ~ cycles ~ ", amp=" ~ amp ~ "mm") }
+	
+	G28 X
+	
+	M104 S{target}
+	M106 S255
+	
+	G90
+	{% set base = x_safe_right - amp %}
+	G1 X{base} F6000
+	
+	M109 S{target}
+	
+	BLTOUCH_DEBUG COMMAND=reset
+	G4 P300
+	BLTOUCH_DEBUG COMMAND=pin_down
+	G4 P300
+	BLTOUCH_DEBUG COMMAND=pin_up
+	G4 P300
+	
+	G91
+	{% for _ in range(cycles) %}
+	G1 X{amp} F{feed}
+	G1 X-{amp} F{feed}
+	{% endfor %}
+	G90
+	
+	BLTOUCH_DEBUG COMMAND=reset
+	G4 P300
+	BLTOUCH_DEBUG COMMAND=pin_down
+	G4 P300
+	BLTOUCH_DEBUG COMMAND=pin_up
+	
+	{ action_respond_info("DESTRABAR_BLTOUCH finalizado. Prueba: PROBE o G28") }
+	{% endif %}
+
+[gcode_macro PROBE_RECOVERY_PREPARE]
+description = Recuperacion preventiva del probe antes de homing o calibracion
+variable_enabled = 0
+gcode = 
+	{% set enabled = params.ENABLED|default(printer["gcode_macro PROBE_RECOVERY_PREPARE"].enabled)|int %}
+	{% if enabled == 1 %}
+	{% set target = params.TARGET|default(printer.extruder.target|default(200))|float %}
+	{% set cycles = params.CYCLES|default(24)|int %}
+	{% set amp = params.AMP|default(6.0)|float %}
+	{% set feed = params.FEED|default(900)|float %}
+	{ action_respond_info("PROBE_RECOVERY_PREPARE: ejecutando destrabe preventivo del probe") }
+	DESTRABAR_BLTOUCH TARGET={target} CYCLES={cycles} AMP={amp} FEED={feed}
+	{% endif %}
+
+[gcode_macro MATERIAL_RUNTIME]
+description = Estado runtime por material
+variable_abs_fan_lock = 0
+variable_material_name = ""
+variable_upfila_abs_lock = 0
+variable_temp_lock_active = 0
+gcode = 
+	{ action_respond_info("MATERIAL_RUNTIME: material=" ~ material_name ~ " abs_fan_lock=" ~ abs_fan_lock) }
+
+[gcode_macro M106]
+rename_existing = M406
+description = Intercepta control de ventilador para bloquearlo en ABS
+gcode = 
+	{% set lock = printer["gcode_macro MATERIAL_RUNTIME"].abs_fan_lock|int %}
+	{% set speed = params.S|default(255)|float %}
+	
+	{% if lock == 1 and speed > 0 %}
+	{ action_respond_info("M106 omitido: bloqueo de ventilador activo para ABS") }
+	M406 S0
+	{% else %}
+	M406 {rawparams}
+	{% endif %}
+
+[gcode_macro M107]
+rename_existing = M407
+description = Comando fan off compatible con bloqueo ABS
+gcode = 
+	M407
+
+[gcode_macro SET_UPFILA_ABS_LOCK]
+description = Habilita/deshabilita bloqueo de ventilador para ABS UP FILA (spool
+gcode = 
+	{% set enable = params.ENABLE|default(0)|int %}
+	SET_GCODE_VARIABLE MACRO=MATERIAL_RUNTIME VARIABLE=upfila_abs_lock VALUE={enable}
+	{ action_respond_info("UPFILA_ABS_LOCK: " ~ enable) }
+
+[gcode_macro M140]
+rename_existing = M140.1
+description = Override M140 para evitar que el slicer cambie la cama cuando se usa Spoolman/Generic
+gcode = 
+	{% set state = printer.print_stats.state|string|lower %}
+	{% set synced = printer["gcode_macro SPOOLMAN_ACTIVE"].synced|int %}
+	{% set material = printer["gcode_macro MATERIAL_RUNTIME"].material_name|string|upper %}
+	{% set lock_active = printer["gcode_macro MATERIAL_RUNTIME"].temp_lock_active|default(0)|int %}
+	{% set use_spoolman = (synced == 1 and lock_active == 1) %}
+	{% set target = params.S|default(-1)|float %}
+	{% if target <= 0 %}
+	
+	M140.1 {rawparams}
+	{% elif state == "printing" and use_spoolman %}
+	{ action_respond_info("M140 ignorado (Spoolman activo): cama fija") }
+	{% else %}
+	M140.1 {rawparams}
+	{% endif %}
+
+[gcode_macro M190]
+rename_existing = M190.1
+description = Override M190 para evitar que el slicer cambie la cama cuando se usa Spoolman/Generic
+gcode = 
+	{% set state = printer.print_stats.state|string|lower %}
+	{% set synced = printer["gcode_macro SPOOLMAN_ACTIVE"].synced|int %}
+	{% set material = printer["gcode_macro MATERIAL_RUNTIME"].material_name|string|upper %}
+	{% set lock_active = printer["gcode_macro MATERIAL_RUNTIME"].temp_lock_active|default(0)|int %}
+	{% set use_spoolman = (synced == 1 and lock_active == 1) %}
+	{% set target = params.S|default(-1)|float %}
+	{% if target <= 0 %}
+	M190.1 {rawparams}
+	{% elif state == "printing" and use_spoolman %}
+	{ action_respond_info("M190 ignorado (Spoolman activo): cama fija") }
+	{% else %}
+	M190.1 {rawparams}
+	{% endif %}
+
+[gcode_macro M104]
+rename_existing = M104.1
+description = Override M104 para evitar que el slicer cambie la boquilla cuando se usa Spoolman/Generic
+gcode = 
+	{% set state = printer.print_stats.state|string|lower %}
+	{% set synced = printer["gcode_macro SPOOLMAN_ACTIVE"].synced|int %}
+	{% set material = printer["gcode_macro MATERIAL_RUNTIME"].material_name|string|upper %}
+	{% set lock_active = printer["gcode_macro MATERIAL_RUNTIME"].temp_lock_active|default(0)|int %}
+	{% set use_spoolman = (synced == 1 and lock_active == 1) %}
+	{% set target = params.S|default(-1)|float %}
+	{% if target <= 0 %}
+	
+	M104.1 {rawparams}
+	{% elif state == "printing" and use_spoolman %}
+	{ action_respond_info("M104 ignorado (Spoolman activo): boquilla fija") }
+	{% else %}
+	M104.1 {rawparams}
+	{% endif %}
+
+[gcode_macro M109]
+rename_existing = M109.1
+description = Override M109 para evitar que el slicer cambie la boquilla cuando se usa Spoolman/Generic
+gcode = 
+	{% set state = printer.print_stats.state|string|lower %}
+	{% set synced = printer["gcode_macro SPOOLMAN_ACTIVE"].synced|int %}
+	{% set material = printer["gcode_macro MATERIAL_RUNTIME"].material_name|string|upper %}
+	{% set lock_active = printer["gcode_macro MATERIAL_RUNTIME"].temp_lock_active|default(0)|int %}
+	{% set use_spoolman = (synced == 1 and lock_active == 1) %}
+	{% set target = params.S|default(-1)|float %}
+	{% if target <= 0 %}
+	M109.1 {rawparams}
+	{% elif state == "printing" and use_spoolman %}
+	{ action_respond_info("M109 ignorado (Spoolman activo): boquilla fija") }
+	{% else %}
+	M109.1 {rawparams}
+	{% endif %}
+
+[delayed_gcode DELAYED_PRINTER_OFF]
+initial_duration = 0.
+gcode = 
+	{% if printer.idle_timeout.state == "Idle" %}
+	{% if printer["extruder"].temperature > 50 %}
+	UPDATE_DELAYED_GCODE ID=DELAYED_PRINTER_OFF DURATION=60
+	{% else %}
+	
+	POWER_OFF_PRINTER
+	{% endif %}
+	{% else %}
+	M118 Printer not idle, cancelled PRINTER_OFF.
+	{% endif %}
+
+[sdcard_loop]
+
+[gcode_macro START_LOOP]
+description = Compatibilidad con perfiles antiguos de Orca
+gcode = 
+	{ action_respond_info("START_LOOP en modo compatibilidad (sin loop de Klipper)") }
+
+[gcode_macro STOP_LOOPING]
+description = Compatibilidad con perfiles antiguos de Orca
+gcode = 
+	{ action_respond_info("STOP_LOOPING en modo compatibilidad (sin loop de Klipper)") }
+
+[gcode_macro PRINT_FINISHED]
+description = Cierre ligero; la transicion la maneja Moonraker Job Queue
+gcode = 
+	{ action_respond_info("Print finished") }
+
+[gcode_macro QUEUE_TRANSITION]
+description = Transicion entre trabajos del Job Queue (Moonraker): enfria a 45 C y luego empuja la pieza
+gcode = 
+	{ action_respond_info("Queue: iniciando transicion...") }
+	
+	G91
+	G1 Z5 F1800
+	G90
+	
+	SET_GCODE_VARIABLE MACRO=COOLDOWN VARIABLE=extruder_temp VALUE=175
+	SET_GCODE_VARIABLE MACRO=COOLDOWN VARIABLE=bed_temp VALUE=45
+	COOLDOWN
+	
+	MANUAL_CLEAR_BED
+	
+	{ action_respond_info("Queue: transicion lista. Cargando siguiente trabajo...") }
+
+[gcode_macro END_PRINT]
+gcode = 
+	{ action_respond_info("terminando...") }
+	
+	
+	SET_GCODE_VARIABLE MACRO=MATERIAL_RUNTIME VARIABLE=abs_fan_lock VALUE=0
+	
+	
+	G91
+	G1 E-2 F2700
+	G1 E-2 Z0.2 F2400
+	G90
+	
+	
+	{% if "xyz" in printer.toolhead.homed_axes %}
+	{% set x_park = (printer.toolhead.axis_maximum.x|float) / 2.0 %}
+	{% set y_park = (printer.toolhead.axis_maximum.y|float) - 5.0 %}
+	{% set z_now = printer.toolhead.position.z|float %}
+	{% set z_max = printer.toolhead.axis_maximum.z|float %}
+	{% set z_park = z_now + 10.0 %}
+	{% if z_park > z_max %}
+	{% set z_park = z_max %}
+	{% endif %}
+	
+	G1 Z{z_park} F1200
+	G1 X{x_park} Y{y_park} F6000
+	{% endif %}
+	
+	
+	
+	M106 S0
+	M104 S0
+	M140 S0
+	TURN_OFF_HEATERS
+
+[gcode_macro PRINT_END]
+description = End of printing
+gcode = 
+	END_PRINT
+
+[gcode_macro SPOOLMAN_SYNC_AT_PRINT_START]
+description = Dispara sincronización automática desde Moonraker (Spoolman -> Klipper)
+gcode = 
+	
+	
+	{ action_respond_info("SPOOLMAN_SYNC_AT_PRINT_START: sin shell_command en este fork, conservando estado actual") }
+
+[delayed_gcode SPOOLMAN_IDLE_SYNC_LOOP]
+initial_duration = 0
+gcode = 
+	{% set state = printer.print_stats.state|string|lower %}
+	{% if state != "printing" and state != "paused" %}
+	SPOOLMAN_SYNC_AT_PRINT_START
+	{% endif %}
+	UPDATE_DELAYED_GCODE ID=SPOOLMAN_IDLE_SYNC_LOOP DURATION=60
+
+[gcode_macro SPOOLMAN_ACTIVE]
+description = Valores de temperatura sincronizados desde Spoolman
+variable_nozzle_temp = 200.0
+variable_bed_temp = 60.0
+variable_remaining_g = 0.0
+variable_vendor = ""
+variable_filament_name = ""
+variable_material = ""
+variable_pressure_advance = 0.1
+variable_z_offset = 0.0
+variable_fan_lock = 0
+variable_initial_purge_distance = 100.0
+variable_synced = 0
+gcode = 
+	{ action_respond_info("Spoolman -> nozzle=" ~ nozzle_temp ~ " bed=" ~ bed_temp ~ " remaining_g=" ~ remaining_g ~ " vendor='" ~ vendor ~ "' name='" ~ filament_name ~ "' material='" ~ material ~ "' pa=" ~ pressure_advance ~ " purge_mm=" ~ initial_purge_distance ~ " synced=" ~ synced) }
+
+[gcode_macro SYNC_SPOOLMAN_NOW]
+description = Sincroniza datos del spool activo (temperaturas, identidad y PA)
+gcode = 
+	{% set has_nozzle = params.NOZZLE is defined %}
+	{% set has_bed = params.BED is defined %}
+	{% set has_remaining = params.REMAINING_G is defined %}
+	{% set has_vendor = params.VENDOR is defined %}
+	{% set has_name = params.FILAMENT_NAME is defined %}
+	{% set has_material = params.MATERIAL is defined %}
+	{% set has_pa = params.PRESSURE_ADVANCE is defined %}
+	{% set has_z = params.Z_OFFSET is defined %}
+	{% set has_fan = params.FAN_LOCK is defined %}
+	{% set has_purge = params.INITIAL_PURGE_DISTANCE is defined %}
+	
+	{% if has_nozzle %}
+	SET_GCODE_VARIABLE MACRO=SPOOLMAN_ACTIVE VARIABLE=nozzle_temp VALUE={params.NOZZLE|float}
+	{% endif %}
+	{% if has_bed %}
+	SET_GCODE_VARIABLE MACRO=SPOOLMAN_ACTIVE VARIABLE=bed_temp VALUE={params.BED|float}
+	{% endif %}
+	{% if has_remaining %}
+	SET_GCODE_VARIABLE MACRO=SPOOLMAN_ACTIVE VARIABLE=remaining_g VALUE={params.REMAINING_G|float}
+	{% endif %}
+	
+	{% if has_vendor %}
+	SET_GCODE_VARIABLE MACRO=SPOOLMAN_ACTIVE VARIABLE=vendor VALUE='"{params.VENDOR|string|replace("\"", "")}"'
+	{% endif %}
+	{% if has_name %}
+	SET_GCODE_VARIABLE MACRO=SPOOLMAN_ACTIVE VARIABLE=filament_name VALUE='"{params.FILAMENT_NAME|string|replace("\"", "")}"'
+	{% endif %}
+	{% if has_material %}
+	SET_GCODE_VARIABLE MACRO=SPOOLMAN_ACTIVE VARIABLE=material VALUE='"{params.MATERIAL|string|replace("\"", "")}"'
+	{% endif %}
+	{% if has_pa %}
+	SET_GCODE_VARIABLE MACRO=SPOOLMAN_ACTIVE VARIABLE=pressure_advance VALUE={params.PRESSURE_ADVANCE|float}
+	{% endif %}
+	{% if has_z %}
+	SET_GCODE_VARIABLE MACRO=SPOOLMAN_ACTIVE VARIABLE=z_offset VALUE={params.Z_OFFSET|float}
+	{% endif %}
+	{% if has_fan %}
+	SET_GCODE_VARIABLE MACRO=SPOOLMAN_ACTIVE VARIABLE=fan_lock VALUE={params.FAN_LOCK|int}
+	{% endif %}
+	{% if has_purge %}
+	{% set purge_mm = params.INITIAL_PURGE_DISTANCE|float %}
+	{% if purge_mm < 0.0 %}{% set purge_mm = 0.0 %}{% endif %}
+	{% if purge_mm > 300.0 %}{% set purge_mm = 300.0 %}{% endif %}
+	SET_GCODE_VARIABLE MACRO=SPOOLMAN_ACTIVE VARIABLE=initial_purge_distance VALUE={purge_mm}
+	{% endif %}
+	
+	
+	{% if has_nozzle or has_bed or has_remaining or has_pa or has_z or has_fan or has_purge %}
+	SET_GCODE_VARIABLE MACRO=SPOOLMAN_ACTIVE VARIABLE=synced VALUE=1
+	{% endif %}
+	
+	{% if not has_nozzle and not has_bed and not has_remaining and not has_vendor and not has_name and not has_material and not has_pa and not has_z and not has_fan and not has_purge %}
+	{ action_respond_info("Uso: SYNC_SPOOLMAN_NOW NOZZLE=<temp> BED=<temp> REMAINING_G=<g> PRESSURE_ADVANCE=<float> Z_OFFSET=<float> FAN_LOCK=<0|1> INITIAL_PURGE_DISTANCE=<mm>") }
+	{% endif %}
+
+[gcode_macro CHECK_FILAMENT_STOCK]
+description = Chequeo informativo de material (no bloqueante)
+gcode = 
+	{% set required = params.REQUIRED_G|default(0)|float %}
+	{% set required_mm = params.REQUIRED_MM|default(0)|float %}
+	{% set diameter = params.FILAMENT_DIAMETER|default(1.75)|float %}
+	{% set density = params.FILAMENT_DENSITY|default(1.24)|float %}
+	{% set remaining = printer["gcode_macro SPOOLMAN_ACTIVE"].remaining_g|float %}
+	{% set synced = printer["gcode_macro SPOOLMAN_ACTIVE"].synced|int %}
+	
+	{% if required <= 0 and required_mm > 0 and diameter > 0 and density > 0 %}
+	{% set radius = diameter / 2.0 %}
+	{% set volume_mm3 = 3.141592653589793 * radius * radius * required_mm %}
+	{% set required = (volume_mm3 / 1000.0) * density %}
+	{ action_respond_info("CHECK_FILAMENT_STOCK: REQUIRED_G no disponible, calculado desde mm/densidad = " ~ ("%.2f" % required) ~ "g") }
+	{% endif %}
+	
+	{% if required <= 0 %}
+	{ action_respond_info("CHECK_FILAMENT_STOCK: REQUIRED_G no definido, chequeo no bloqueante") }
+	{% elif synced != 1 %}
+	{ action_respond_info("CHECK_FILAMENT_STOCK: Spoolman no sincronizado, chequeo no bloqueante") }
+	{% elif remaining < required %}
+	{ action_respond_info("CHECK_FILAMENT_STOCK: advertencia, requerido=" ~ ("%.1f" % required) ~ "g disponible=" ~ ("%.1f" % remaining) ~ "g") }
+	{% else %}
+	{ action_respond_info("Material OK: requerido=" ~ required ~ "g disponible=" ~ remaining ~ "g") }
+	{% endif %}
+
+[gcode_macro FILAMENT_WATCHDOG]
+description = Configura monitor de material por Spoolman (pausa por bajo stock)
+variable_enabled = 1
+variable_threshold_g = 3.0
+variable_interval_s = 60
+variable_tripped = 0
+gcode = 
+	{% if params.ENABLED is defined %}
+	SET_GCODE_VARIABLE MACRO=FILAMENT_WATCHDOG VARIABLE=enabled VALUE={params.ENABLED|int}
+	{% endif %}
+	{% if params.THRESHOLD_G is defined %}
+	SET_GCODE_VARIABLE MACRO=FILAMENT_WATCHDOG VARIABLE=threshold_g VALUE={params.THRESHOLD_G|float}
+	{% endif %}
+	{% if params.INTERVAL_S is defined %}
+	SET_GCODE_VARIABLE MACRO=FILAMENT_WATCHDOG VARIABLE=interval_s VALUE={params.INTERVAL_S|int}
+	{% endif %}
+	{% if params.RESET is defined and params.RESET|int == 1 %}
+	SET_GCODE_VARIABLE MACRO=FILAMENT_WATCHDOG VARIABLE=tripped VALUE=0
+	{% endif %}
+	{ action_respond_info("FILAMENT_WATCHDOG: enabled=" ~ enabled ~ " threshold_g=" ~ threshold_g ~ " interval_s=" ~ interval_s ~ " tripped=" ~ tripped) }
+
+[delayed_gcode FILAMENT_WATCHDOG_LOOP]
+initial_duration = 12
+gcode = 
+	{% set enabled = printer["gcode_macro FILAMENT_WATCHDOG"].enabled|int %}
+	{% set threshold = printer["gcode_macro FILAMENT_WATCHDOG"].threshold_g|float %}
+	{% set interval = printer["gcode_macro FILAMENT_WATCHDOG"].interval_s|int %}
+	{% set tripped = printer["gcode_macro FILAMENT_WATCHDOG"].tripped|int %}
+	{% set synced = printer["gcode_macro SPOOLMAN_ACTIVE"].synced|int %}
+	{% set remaining = printer["gcode_macro SPOOLMAN_ACTIVE"].remaining_g|float %}
+	{% set state = printer.print_stats.state|string|lower %}
+	{% set idle_state = printer.idle_timeout.state|string|lower %}
+	{% set is_printing = (state == "printing") or (idle_state == "printing") %}
+	
+	{% if enabled == 1 and synced == 1 %}
+	{% if is_printing and remaining <= threshold and tripped == 0 %}
+	SET_GCODE_VARIABLE MACRO=FILAMENT_WATCHDOG VARIABLE=tripped VALUE=1
+	RESPOND TYPE=command MSG="action:prompt_begin Material bajo"
+	RESPOND TYPE=command MSG='{"action:prompt_text Quedan %.1fg (umbral %.1fg). Cambia el material y reanuda." % (remaining, threshold)}'
+	RESPOND TYPE=command MSG="action:prompt_footer_button Cerrar|RESPOND TYPE=command MSG=action:prompt_end|secondary"
+	RESPOND TYPE=command MSG="action:prompt_footer_button Reanudar|RESUME|primary"
+	RESPOND TYPE=command MSG="action:prompt_show"
+	{ action_respond_info("FILAMENT_WATCHDOG: material bajo, pausando impresion") }
+	PAUSE
+	{% elif tripped == 1 and remaining > (threshold + 0.2) %}
+	SET_GCODE_VARIABLE MACRO=FILAMENT_WATCHDOG VARIABLE=tripped VALUE=0
+	{ action_respond_info("FILAMENT_WATCHDOG: stock recuperado, monitor rearmado") }
+	{% endif %}
+	{% endif %}
+	
+	{% if interval < 10 %}
+	UPDATE_DELAYED_GCODE ID=FILAMENT_WATCHDOG_LOOP DURATION=10
+	{% else %}
+	UPDATE_DELAYED_GCODE ID=FILAMENT_WATCHDOG_LOOP DURATION={interval}
+	{% endif %}
+
+[gcode_macro START_PRINT]
+gcode = 
+	
+	
+	
+	{% if printer["gcode_macro SPOOLMAN_SYNC_AT_PRINT_START"] is defined %}
+	SPOOLMAN_SYNC_AT_PRINT_START
+	{% endif %}
+	
+	
+	G1 Z50.0 F1000
+	
+	
+	
+	{% set profile_hint = params.FILAMENT_PROFILE|default(params.FILAMENT_TYPE|default(params.MATERIAL_TYPE|default("")))|string %}
+	{% set profile_l = profile_hint|lower|trim %}
+	{% set profile_u = profile_hint|upper|trim %}
+	{% set sp_synced_early = printer["gcode_macro SPOOLMAN_ACTIVE"].synced|default(0)|int %}
+	{% set use_spoolman = (profile_l == "generic" or profile_l.startswith("generic ")) or (params.USE_SPOOLMAN|default(0)|int == 1) or (sp_synced_early == 1) %}
+	{% set BED_TEMP = params.BED_TEMP|default(55)|float %}
+	{% set EXTRUDER_TEMP = params.EXTRUDER_TEMP|default(220)|float %}
+	{% set purge_mm = printer["gcode_macro SPOOLMAN_ACTIVE"].initial_purge_distance|default(100.0)|float %}
+	{% if purge_mm < 0.0 %}{% set purge_mm = 0.0 %}{% endif %}
+	{% if purge_mm > 300.0 %}{% set purge_mm = 300.0 %}{% endif %}
+	
+	{% set sp_synced = printer["gcode_macro SPOOLMAN_ACTIVE"].synced|default(0)|int %}
+	{% set sp_pa = printer["gcode_macro SPOOLMAN_ACTIVE"].pressure_advance|default(-1.0)|float %}
+	{% set sp_fan_lock = printer["gcode_macro SPOOLMAN_ACTIVE"].fan_lock|default(0)|int %}
+	{% set sp_zoff = printer["gcode_macro SPOOLMAN_ACTIVE"].z_offset|default(0.0)|float %}
+	{% set abs_fan_lock = 1 if (use_spoolman and sp_fan_lock == 1) else 0 %}
+	
+	{% if use_spoolman and sp_pa >= 0 %}
+	SET_PRESSURE_ADVANCE ADVANCE={sp_pa}
+	{ action_respond_info("Spoolman PA aplicado: " ~ sp_pa) }
+	{% endif %}
+	{% if abs_fan_lock == 1 %}
+	{ action_respond_info("Fan-lock activo desde Spoolman (fan_lock=1)") }
+	{% endif %}
+	{ action_respond_info("Spoolman z_offset reportado: " ~ ("%+.3f" % sp_zoff)) }
+	
+	
+	
+	
+	SET_GCODE_VARIABLE MACRO=MATERIAL_RUNTIME VARIABLE=abs_fan_lock VALUE={abs_fan_lock}
+	SET_GCODE_VARIABLE MACRO=MATERIAL_RUNTIME VARIABLE=temp_lock_active VALUE=0
+	{% set runtime_material = "GENERIC" if use_spoolman else profile_hint %}
+	SET_GCODE_VARIABLE MACRO=MATERIAL_RUNTIME VARIABLE=material_name VALUE='"{runtime_material}"'
+	{% if abs_fan_lock == 1 %}
+	M107
+	{ action_respond_info("ABS detectado: ventilacion de capa bloqueada (M106 omitido)") }
+	{% endif %}
+	
+	
+	APPLY_MATERIAL_Z_OFFSET
+	
+	
+	SET_GCODE_VARIABLE MACRO=FILAMENT_WATCHDOG VARIABLE=tripped VALUE=0
+	UPDATE_DELAYED_GCODE ID=FILAMENT_WATCHDOG_LOOP DURATION=5
+	{% if use_spoolman %}
+	{% set sp_bed = printer["gcode_macro SPOOLMAN_ACTIVE"].bed_temp|float %}
+	{% set sp_noz = printer["gcode_macro SPOOLMAN_ACTIVE"].nozzle_temp|float %}
+	{% set sp_default = (sp_bed == 60.0 and sp_noz == 200.0) %}
+	{% set orca_non_default = (BED_TEMP != 60.0 or EXTRUDER_TEMP != 200.0) %}
+	{% if sp_default and orca_non_default %}
+	{ action_respond_info("START_PRINT Generic detectado, pero Spoolman no sincronizado (200/60). Manteniendo Orca: cama=" ~ BED_TEMP ~ " / boquilla=" ~ EXTRUDER_TEMP) }
+	{% else %}
+	{% if sp_bed > 0 %}{% set BED_TEMP = sp_bed %}{% endif %}
+	{% if sp_noz > 0 %}{% set EXTRUDER_TEMP = sp_noz %}{% endif %}
+	{ action_respond_info("START_PRINT usando Spoolman (Generic): " ~ profile_hint ~ " cama=" ~ BED_TEMP ~ " / boquilla=" ~ EXTRUDER_TEMP) }
+	{% endif %}
+	{% else %}
+	{ action_respond_info("START_PRINT usando temperaturas de Orca: " ~ profile_hint ~ " cama=" ~ BED_TEMP ~ " / boquilla=" ~ EXTRUDER_TEMP) }
+	{% endif %}
+	
+	
+	
+	PROBE_RECOVERY_PREPARE TARGET={EXTRUDER_TEMP}
+	
+	
+	M220 S100
+	M221 S100
+	
+	
+	M140 S{BED_TEMP}
+	
+	
+	G28
+	
+	G92 E0
+	
+	
+	BED_MESH_CALIBRATE PROFILE="current"
+	
+	G1 Z2.0 F3000
+	G1 X-2.1 Y20 Z1 F5000.0
+	
+	
+	M190 S{BED_TEMP}
+	
+	M109 S{EXTRUDER_TEMP}
+	SET_GCODE_VARIABLE MACRO=MATERIAL_RUNTIME VARIABLE=temp_lock_active VALUE=1
+	{ action_respond_info("Temp-lock Spoolman activo para el resto de la impresion") }
+	
+	
+	G1 X-17 Y80 Z10 F3000
+	{ action_respond_info("Purga inicial Spoolman: " ~ ("%.1f" % purge_mm) ~ " mm @7.0 mm/s") }
+	G1 E{purge_mm} F420
+	
+	G92 E0
+	G1 E-1.0000 F500
+	
+	G1 E0.0000 F1800
+
+[gcode_macro WIPE_OUT]
+gcode = 
+	G91
+	G1 E-2 F2700
+	G1 E-2 Z0.2 F2400
+	G1 X5 Y5 F3000
+	G1 Z10
+	G90
+	G1 X0 Y225
+
+[gcode_macro COOLDOWN]
+variable_extruder_temp = 0
+variable_bed_temp = 0
+gcode = 
+	{% if printer["gcode_macro COOLDOWN"].extruder_temp > 0 and printer["gcode_macro COOLDOWN"].bed_temp > 0 %}
+	{ action_respond_info("Enfriando...") }
+	SET_HEATER_TEMPERATURE HEATER=extruder TARGET={ printer["gcode_macro COOLDOWN"].extruder_temp }
+	SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET={ printer["gcode_macro COOLDOWN"].bed_temp }
+	TEMPERATURE_WAIT SENSOR=heater_bed MAXIMUM={ printer["gcode_macro COOLDOWN"].bed_temp + 1}
+	{% endif %}
+
+[gcode_macro MANUAL_CLEAR_BED]
+gcode = 
+	{ action_respond_info("Retirando pieza...") }
+	G90
+	G1 X120.0 Y230.0 Z1.0 F3000
+	G1 Y0.0 F3000
+	G1 Y20.0 F3000
+	G1 X0.0 F3000
+	G1 Y150.0 F3000
+	G1 Y0.0 F3000
+
+[gcode_macro PID_EXTRUDER]
+gcode = 
+	PID_CALIBRATE HEATER=extruder TARGET=210
+	SAVE_CONFIG
+
+[gcode_macro PID_BED]
+gcode = 
+	PID_CALIBRATE HEATER=heater_bed TARGET=60
+	SAVE_CONFIG
+
+[gcode_macro FILAMENT_LOAD]
+gcode = 
+	{% set load = params.L|default(100)|float * 0.5 %}
+	{% set extruder_temp = params.T|default(210)|float %}
+	SAVE_GCODE_STATE NAME=FILAMENT_LOAD_STATE
+	LOW_TEMP_CHECK T={extruder_temp}
+	M118 Loading filament
+	M83
+	G1 E{load} F1500
+	G4 P1000
+	G1 E{load} F200
+	RESTORE_GCODE_STATE NAME=FILAMENT_LOAD_STATE
+	BEEP
+
+[gcode_macro FILAMENT_UNLOAD]
+gcode = 
+	{% set unload = params.U|default(100)|float %}
+	{% set extruder_temp = params.T|default(200)|float %}
+	SAVE_GCODE_STATE NAME=FILAMENT_UNLOAD_STATE
+	LOW_TEMP_CHECK T={extruder_temp}
+	M118 Unloading filament
+	M83
+	G1 E2 F200
+	G1 E-10 F200
+	G1 E-{unload} F1500
+	RESTORE_GCODE_STATE NAME=FILAMENT_UNLOAD_STATE
+
+[gcode_macro LOW_TEMP_CHECK]
+gcode = 
+	{% set extruder_temp = params.T|default(200)|float %}
+	{% if printer.extruder.target > extruder_temp %}
+	{% set extruder_temp = printer.extruder.target %}
+	{% endif %}
+	{% if printer.extruder.temperature < extruder_temp %}
+	M118 Heating to {extruder_temp}
+	SET_HEATER_TEMPERATURE HEATER=extruder TARGET={extruder_temp}
+	TEMPERATURE_WAIT SENSOR=extruder MINIMUM={extruder_temp}
+	{% endif %}
+
+[gcode_macro calibrar_punta]
+description = calibra z offset
+gcode = 
+	PROBE_RECOVERY_PREPARE
+	PRTOUCH_PROBE_ZOFFSET
+
+[gcode_macro EXTRAER_MATERIAL]
+description = extrae material con temperatura de spoolman (o T manual) con limites seguros
+gcode = 
+	{% set synced = printer["gcode_macro SPOOLMAN_ACTIVE"].synced|default(0)|int %}
+	{% set spool_temp = printer["gcode_macro SPOOLMAN_ACTIVE"].nozzle_temp|default(0)|float %}
+	{% set manual_t = params.T|default(-1)|float %}
+	{% set max_nozzle = printer.configfile.settings.extruder.max_temp|default(260)|float %}
+	{% set safe_cap = max_nozzle - 5.0 %}
+	{% set auto_cool = params.COOL|default(1)|int %}
+	{% if manual_t > 0 %}
+	{% set extruder_temp = manual_t %}
+	{% elif synced == 1 and spool_temp > 0 %}
+	{% set extruder_temp = spool_temp %}
+	{% else %}
+	{% set extruder_temp = 200.0 %}
+	{% endif %}
+	{% if extruder_temp < 160.0 %}
+	{% set extruder_temp = 160.0 %}
+	{% endif %}
+	{% if extruder_temp > safe_cap %}
+	{% set extruder_temp = safe_cap %}
+	{% endif %}
+	{% set unload = params.U|default(120)|float %}
+	SAVE_GCODE_STATE NAME=EXTRAER_MATERIAL_STATE
+	LOW_TEMP_CHECK T={extruder_temp}
+	M118 Extrayendo material a {extruder_temp}C (spool={spool_temp}C, synced={synced}, cap={safe_cap}C)
+	M83
+	G1 E2 F200
+	G1 E-10 F200
+	G1 E-{unload} F1500
+	RESTORE_GCODE_STATE NAME=EXTRAER_MATERIAL_STATE
+	{% if auto_cool == 1 and printer.print_stats.state|string|lower != "printing" %}
+	M104 S0
+	M118 Extrusor apagado al finalizar EXTRAER_MATERIAL
+	{% else %}
+	M118 Extrusor se mantiene caliente (COOL={auto_cool})
+	{% endif %}
+
+[filter]
+
+[dirzctl]
+
+[hx711s]
+sensor0_clk_pin = PA4
+sensor0_sdo_pin = PC6
+
+[prtouch]
+sensor_x = 21
+sensor_y = 30
+clr_noz_start_x = 15
+clr_noz_start_y = 25
+clr_noz_len_y = 15
+s_hot_min_temp = 160
+s_hot_max_temp = 200
+s_bed_max_temp = 60
+show_msg = True
+wipe_retract_distance = 2
+
+[filament_switch_sensor FilamentSensor]
+switch_pin = ^PC15
+pause_on_runout = True
+pause_delay = 3.0
+runout_gcode = PAUSE
+
+[exclude_object]
+
+[force_move]
+enable_force_move = true
+
+[idle_timeout]
+timeout = 99999
+
+[stepper_x]
+step_pin = PC2
+dir_pin = !PB9
+enable_pin = !PC3
+microsteps = 64
+rotation_distance = 40
+endstop_pin = !PA5
+position_endstop = -17
+position_min = -17
+position_max = 219
+homing_speed = 50
+
+[stepper_y]
+step_pin = PB8
+dir_pin = PB7
+enable_pin = !PC3
+microsteps = 64
+rotation_distance = 40
+endstop_pin = !PA6
+position_endstop = -11
+position_min = -11
+position_max = 230
+homing_speed = 50
+
+[stepper_z]
+step_pin = PB6
+dir_pin = !PB5
+enable_pin = !PC3
+microsteps = 16
+rotation_distance = 8
+endstop_pin = probe:z_virtual_endstop
+position_min = -2
+position_max = 250
+homing_speed = 4
+second_homing_speed = 1
+homing_retract_dist = 2.0
+
+[tmc2209 stepper_x]
+uart_pin = PB12
+run_current = 0.60
+sense_resistor = 0.150
+stealthchop_threshold = 0
+interpolate = false
+
+[tmc2209 stepper_y]
+uart_pin = PB13
+run_current = 0.60
+sense_resistor = 0.150
+stealthchop_threshold = 0
+interpolate = false
+
+[tmc2209 stepper_z]
+uart_pin = PB14
+run_current = 0.8
+sense_resistor = 0.150
+stealthchop_threshold = 0
+interpolate = false
+
+[firmware_retraction]
+retract_length = 1.2
+retract_speed = 40
+unretract_extra_length = 0.02
+unretract_speed = 30
+
+[extruder]
+max_extrude_only_distance = 300.0
+max_extrude_only_velocity = 7
+pressure_advance = 0.1
+step_pin = PB4
+dir_pin = PB3
+enable_pin = !PC3
+microsteps = 16
+rotation_distance = 7.44
+nozzle_diameter = 0.400
+filament_diameter = 1.750
+heater_pin = PA1
+sensor_type = EPCOS 100K B57560G104F
+sensor_pin = PC5
+control = pid
+pid_kp = 27.142
+pid_ki = 1.371
+pid_kd = 134.351
+min_extrude_temp = 50
+min_temp = 0
+max_temp = 350
+
+[heater_bed]
+heater_pin = PB2
+sensor_type = EPCOS 100K B57560G104F
+sensor_pin = PC4
+min_temp = 0
+max_temp = 150
+control = pid
+pid_kp = 69.434
+pid_ki = 0.880
+pid_kd = 1369.578
+
+[heater_fan hotend_fan]
+pin = PC1
+max_power = 1.0
+shutdown_speed = 0
+cycle_time = 0.010
+hardware_pwm = false
+kick_start_time = 0.100
+off_below = 0.0
+heater = extruder
+heater_temp = 50
+fan_speed = 1.0
+
+[fan]
+pin = PA0
+
+[mcu]
+serial = /dev/serial/by-id/usb-1a86_USB_Serial-if00-port0
+restart_method = command
+
+[printer]
+kinematics = cartesian
+max_velocity = 250
+max_accel = 2500
+max_z_velocity = 5
+square_corner_velocity = 5.0
+max_z_accel = 100
+
+[bltouch]
+sensor_pin = ^PC14
+control_pin = PC13
+x_offset = -23.0
+y_offset = -14.5
+speed = 20
+pin_move_time = 0.4
+stow_on_each_sample = False
+probe_with_touch_mode = True
+z_offset = 2.570
+
+[safe_z_home]
+home_xy_position = 140,150
+speed = 50
+z_hop = 10
+z_hop_speed = 5
+
+[bed_mesh]
+speed = 120
+horizontal_move_z = 5
+mesh_min = 30,30
+mesh_max = 190,190
+probe_count = 10,10
+algorithm = bicubic
+
+[output_pin beeper]
+pin = PB0
+
+[screws_tilt_adjust]
+screw1 = 54.5, 45.5
+screw1_name = front left screw
+screw2 = 224.5, 45.5
+screw2_name = front right screw
+screw3 = 224.5, 215.5
+screw3_name = rear right screw
+screw4 = 54.5, 215.5
+screw4_name = rear left screw
+horizontal_move_z = 10.
+speed = 50.
+screw_thread = CCW-M4
+
+[temperature_sensor mcu_temp]
+sensor_type = temperature_mcu
+min_temp = 0
+max_temp = 100
+
+[temperature_sensor Orange_Pi]
+sensor_type = temperature_host
+min_temp = 10
+max_temp = 100
+
+[bed_mesh default]
+version = 1
+points = 
+	0.367500, 0.292500, 0.257500, 0.210000, 0.132500, 0.075000, 0.035000, 0.000000, -0.085000, -0.127500
+	0.367500, 0.297500, 0.257500, 0.210000, 0.137500, 0.085000, 0.047500, 0.007500, -0.075000, -0.115000
+	0.330000, 0.260000, 0.227500, 0.190000, 0.115000, 0.072500, 0.035000, 0.000000, -0.180000, -0.110000
+	0.315000, 0.252500, 0.217500, 0.177500, 0.115000, 0.070000, 0.037500, 0.000000, -0.075000, -0.112500
+	0.277500, 0.215000, 0.195000, 0.160000, 0.097500, 0.060000, 0.032500, 0.005000, -0.065000, -0.092500
+	0.250000, 0.200000, 0.180000, 0.142500, 0.082500, 0.052500, 0.027500, 0.005000, -0.060000, -0.087500
+	0.207500, 0.160000, 0.147500, 0.120000, 0.067500, 0.042500, 0.037500, 0.012500, -0.047500, -0.065000
+	0.185000, 0.140000, 0.127500, 0.100000, 0.052500, 0.032500, 0.015000, -0.002500, -0.055000, -0.075000
+	0.142500, 0.102500, 0.100000, 0.082500, 0.040000, 0.022500, 0.010000, 0.002500, -0.050000, -0.057500
+	0.135000, 0.095000, 0.090000, 0.070000, 0.027500, 0.015000, 0.002500, -0.005000, -0.055000, -0.062500
+x_count = 10
+y_count = 10
+mesh_x_pps = 2
+mesh_y_pps = 2
+algo = bicubic
+tension = 0.2
+min_x = 30.0
+max_x = 189.93
+min_y = 30.0
+max_y = 189.93
+
+[bed_mesh current]
+version = 1
+points = 
+	0.585000, 0.485000, 0.397500, 0.392500, 0.332500, 0.165000, 0.090000, 0.047500, 0.010000, -0.007500
+	0.395000, 0.355000, 0.310000, 0.242500, 0.167500, 0.115000, 0.087500, 0.055000, -0.012500, -0.105000
+	0.332500, 0.310000, 0.305000, 0.220000, 0.170000, 0.097500, 0.102500, 0.132500, -0.000000, -0.135000
+	0.290000, 0.222500, 0.187500, 0.142500, 0.102500, 0.065000, 0.055000, 0.047500, -0.017500, -0.125000
+	0.192500, 0.150000, 0.145000, 0.107500, 0.070000, 0.005000, -0.007500, -0.030000, -0.075000, -0.155000
+	0.150000, 0.105000, 0.092500, 0.082500, 0.037500, -0.025000, -0.032500, -0.052500, -0.075000, -0.100000
+	0.132500, 0.085000, 0.055000, 0.040000, 0.030000, -0.025000, -0.040000, -0.065000, -0.087500, -0.075000
+	0.102500, 0.055000, 0.080000, 0.035000, 0.047500, 0.007500, -0.017500, -0.052500, -0.067500, -0.110000
+	0.065000, 0.030000, 0.027500, 0.025000, 0.010000, -0.040000, -0.027500, 0.000000, -0.047500, -0.107500
+	0.087500, 0.055000, 0.070000, 0.035000, 0.015000, -0.020000, -0.005000, -0.020000, -0.020000, -0.067500
+x_count = 10
+y_count = 10
+mesh_x_pps = 2
+mesh_y_pps = 2
+algo = bicubic
+tension = 0.2
+min_x = 30.0
+max_x = 189.93
+min_y = 30.0
+max_y = 189.93
+=======================
+extruder: pressure_advance: 0.020000
+pressure_advance_smooth_time: 0.040000
+Loaded MCU 'mcu' 145 commands (1.0.0-658-g72e925e5 / gcc: (15:12.2.rel1-1) 12.2.1 20221205 binutils: (2.40-2+18+b1) 2.40)
+MCU 'mcu' config: ADC_MAX=4095 BUS_PINS_i2c1=PB6,PB7 BUS_PINS_i2c1a=PB8,PB9 BUS_PINS_i2c2=PB10,PB11 BUS_PINS_spi1=PA6,PA7,PA5 BUS_PINS_spi1_PA6_PA7_PA5=PA6,PA7,PA5 BUS_PINS_spi1_PB4_PB5_PB3=PB4,PB5,PB3 BUS_PINS_spi1a=PB4,PB5,PB3 BUS_PINS_spi2=PB14,PB15,PB13 BUS_PINS_spi2_PB14_PB15_PB13=PB14,PB15,PB13 BUS_PINS_spi3=PB4,PB5,PB3 BUS_PINS_spi3_PB4_PB5_PB3=PB4,PB5,PB3 CLOCK_FREQ=72000000 MCU=stm32f103xe PWM_MAX=32768 RECEIVE_WINDOW=192 RESERVE_PINS_serial=PA10,PA9 SERIAL_BAUD=250000 SERIAL_BRIDGE_CONFIG_USART2_PA3,PA2=3 SERIAL_BRIDGE_CONFIG_USART2_PD6,PD5=2 STATS_SUMSQ_BASE=256 STEPPER_OPTIMIZED_EDGE=9 STEPPER_STEP_BOTH_EDGE=1
+Configured MCU 'mcu' (1024 moves)
+toolhead: max_velocity: 250.000000
+max_accel: 1000.000000
+minimum_cruise_ratio: 0.500000
+square_corner_velocity: 5.000000
+Args: ['/home/pi/klipper/klippy/klippy.py', '/home/pi/printer_data/config/printer.cfg', '-I', '/home/pi/printer_data/comms/klippy.serial', '-l', '/home/pi/printer_data/logs/klippy.log', '-a', '/home/pi/printer_data/comms/klippy.sock']
+Git version: '1.0.0-658-g72e925e5-dirty'
+Untracked files: klippy/extras/gcode_shell_command.py
+Branch: master
+Remote: origin
+Tracked URL: https://github.com/jpcurti/ender3-v3-se-klipper-with-display.git
+CPU: 4 core ?
+Device: Raspberry Pi 4 Model B Rev 1.5
+Linux: Linux version 6.12.93+rpt-rpi-v8 (serge@raspberrypi.com) (aarch64-linux-gnu-gcc-12 (Debian 12.2.0-14+deb12u1) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40) #1 SMP PREEMPT Debian 1:6.12.93-1+rpt1 (2026-06-12)
+Python: '3.11.2 (main, Apr  8 2026, 01:58:00) [GCC 12.2.0]'
+webhooks client 548504260880: {'program': 'Moonraker', 'version': 'v0.10.0-30-g6597123'}
+=============== Log rollover at Sat Jul 11 07:45:41 2026 ===============
+Stats 240524.2: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82956177 bytes_read=80581353 bytes_retransmit=9 bytes_invalid=0 send_seq=2628853 receive_seq=2628853 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=31 upcoming_bytes=0 freq=71998846 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.3 Orange_Pi: temp=51.6 print_time=243816.952 buffer_time=1.075 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.29 cputime=5489.520 memavail=3282644
+Stats 240525.2: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82956443 bytes_read=80581667 bytes_retransmit=9 bytes_invalid=0 send_seq=2628862 receive_seq=2628862 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=22 upcoming_bytes=0 freq=71998848 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.5 Orange_Pi: temp=51.6 print_time=243817.552 buffer_time=0.674 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.35 cputime=5489.554 memavail=3282024
+Stats 240526.2: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82956715 bytes_read=80582002 bytes_retransmit=9 bytes_invalid=0 send_seq=2628872 receive_seq=2628872 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998846 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.3 Orange_Pi: temp=51.6 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.35 cputime=5489.581 memavail=3282024
+Stats 240527.2: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82956805 bytes_read=80582338 bytes_retransmit=9 bytes_invalid=0 send_seq=2628879 receive_seq=2628879 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998846 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.6 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.35 cputime=5489.605 memavail=3281772
+Stats 240528.2: gcodein=0 mcu: mcu_awake=0.003 mcu_task_avg=0.000016 mcu_task_stddev=0.000012 bytes_write=82956895 bytes_read=80582656 bytes_retransmit=9 bytes_invalid=0 send_seq=2628886 receive_seq=2628886 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998848 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.5 Orange_Pi: temp=51.6 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.35 cputime=5489.627 memavail=3281548
+Stats 240529.2: gcodein=0 mcu: mcu_awake=0.003 mcu_task_avg=0.000016 mcu_task_stddev=0.000012 bytes_write=82956985 bytes_read=80582976 bytes_retransmit=9 bytes_invalid=0 send_seq=2628893 receive_seq=2628893 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998848 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.35 cputime=5489.651 memavail=3281352
+Stats 240530.3: gcodein=0 mcu: mcu_awake=0.003 mcu_task_avg=0.000016 mcu_task_stddev=0.000012 bytes_write=82957075 bytes_read=80583312 bytes_retransmit=9 bytes_invalid=0 send_seq=2628900 receive_seq=2628900 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998848 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.48 cputime=5489.674 memavail=3280904
+Stats 240531.3: gcodein=0 mcu: mcu_awake=0.003 mcu_task_avg=0.000016 mcu_task_stddev=0.000012 bytes_write=82957165 bytes_read=80583616 bytes_retransmit=9 bytes_invalid=0 send_seq=2628907 receive_seq=2628907 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998848 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.6 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.48 cputime=5489.697 memavail=3279420
+Stats 240532.3: gcodein=0 mcu: mcu_awake=0.003 mcu_task_avg=0.000016 mcu_task_stddev=0.000012 bytes_write=82957255 bytes_read=80583936 bytes_retransmit=9 bytes_invalid=0 send_seq=2628914 receive_seq=2628914 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998847 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.48 cputime=5489.720 memavail=3281080
+Stats 240533.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82957345 bytes_read=80584286 bytes_retransmit=9 bytes_invalid=0 send_seq=2628921 receive_seq=2628921 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998846 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.48 cputime=5489.743 memavail=3281344
+Stats 240534.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82957435 bytes_read=80584590 bytes_retransmit=9 bytes_invalid=0 send_seq=2628928 receive_seq=2628928 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998846 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.6 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.48 cputime=5489.765 memavail=3281376
+Stats 240535.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82957525 bytes_read=80584910 bytes_retransmit=9 bytes_invalid=0 send_seq=2628935 receive_seq=2628935 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998846 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.44 cputime=5489.788 memavail=3281408
+Stats 240536.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82957615 bytes_read=80585246 bytes_retransmit=9 bytes_invalid=0 send_seq=2628942 receive_seq=2628942 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998846 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.44 cputime=5489.812 memavail=3281216
+Stats 240537.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82957705 bytes_read=80585550 bytes_retransmit=9 bytes_invalid=0 send_seq=2628949 receive_seq=2628949 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998846 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.44 cputime=5489.834 memavail=3282900
+Stats 240538.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82957795 bytes_read=80585884 bytes_retransmit=9 bytes_invalid=0 send_seq=2628956 receive_seq=2628956 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998846 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.5 Orange_Pi: temp=51.6 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.44 cputime=5489.855 memavail=3283168
+Stats 240539.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82957885 bytes_read=80586220 bytes_retransmit=9 bytes_invalid=0 send_seq=2628963 receive_seq=2628963 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998846 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.44 cputime=5489.878 memavail=3283120
+Stats 240540.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82957975 bytes_read=80586524 bytes_retransmit=9 bytes_invalid=0 send_seq=2628970 receive_seq=2628970 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998846 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.41 cputime=5489.901 memavail=3282800
+Stats 240541.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82958065 bytes_read=80586844 bytes_retransmit=9 bytes_invalid=0 send_seq=2628977 receive_seq=2628977 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998846 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.41 cputime=5489.924 memavail=3280316
+Stats 240542.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82958155 bytes_read=80587180 bytes_retransmit=9 bytes_invalid=0 send_seq=2628984 receive_seq=2628984 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998846 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.41 cputime=5489.950 memavail=3280244
+Stats 240543.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82958245 bytes_read=80587498 bytes_retransmit=9 bytes_invalid=0 send_seq=2628991 receive_seq=2628991 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998845 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.3 Orange_Pi: temp=52.6 print_time=243817.552 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.41 cputime=5489.973 memavail=3280020
+Stats 240544.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82958420 bytes_read=80587828 bytes_retransmit=9 bytes_invalid=0 send_seq=2629000 receive_seq=2629000 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998850 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243855.836 buffer_time=19.945 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.41 cputime=5489.998 memavail=3278656
+Stats 240545.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82958555 bytes_read=80588169 bytes_retransmit=9 bytes_invalid=0 send_seq=2629008 receive_seq=2629008 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998850 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243855.836 buffer_time=18.944 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.46 cputime=5490.015 memavail=3274404
+Stats 240546.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82958682 bytes_read=80588478 bytes_retransmit=9 bytes_invalid=0 send_seq=2629016 receive_seq=2629016 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998850 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=53.6 print_time=243855.836 buffer_time=17.944 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.46 cputime=5490.028 memavail=3278380
+Stats 240547.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82958809 bytes_read=80588803 bytes_retransmit=9 bytes_invalid=0 send_seq=2629024 receive_seq=2629024 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998849 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243855.836 buffer_time=16.942 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.46 cputime=5490.042 memavail=3279180
+Stats 240548.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000015 mcu_task_stddev=0.000008 bytes_write=82958936 bytes_read=80589158 bytes_retransmit=9 bytes_invalid=0 send_seq=2629032 receive_seq=2629032 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998855 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.5 Orange_Pi: temp=52.6 print_time=243855.836 buffer_time=15.942 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.46 cputime=5490.055 memavail=3279556
+Stats 240549.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000015 mcu_task_stddev=0.000008 bytes_write=82959055 bytes_read=80589467 bytes_retransmit=9 bytes_invalid=0 send_seq=2629040 receive_seq=2629040 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998854 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=53.1 print_time=243855.836 buffer_time=14.941 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.46 cputime=5490.068 memavail=3279860
+Stats 240550.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000015 mcu_task_stddev=0.000008 bytes_write=82959182 bytes_read=80589792 bytes_retransmit=9 bytes_invalid=0 send_seq=2629048 receive_seq=2629048 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998854 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243855.836 buffer_time=13.940 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.42 cputime=5490.093 memavail=3279908
+Stats 240551.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000015 mcu_task_stddev=0.000008 bytes_write=82959309 bytes_read=80590133 bytes_retransmit=9 bytes_invalid=0 send_seq=2629056 receive_seq=2629056 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998853 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=53.6 print_time=243855.836 buffer_time=12.940 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.42 cputime=5490.117 memavail=3275800
+Stats 240552.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000015 mcu_task_stddev=0.000008 bytes_write=82959436 bytes_read=80590442 bytes_retransmit=9 bytes_invalid=0 send_seq=2629064 receive_seq=2629064 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998854 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243855.836 buffer_time=11.940 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.42 cputime=5490.140 memavail=3274804
+Stats 240553.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82959563 bytes_read=80590781 bytes_retransmit=9 bytes_invalid=0 send_seq=2629072 receive_seq=2629072 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998853 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.3 Orange_Pi: temp=52.6 print_time=243855.836 buffer_time=10.939 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.42 cputime=5490.161 memavail=3270728
+Stats 240554.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82959690 bytes_read=80591122 bytes_retransmit=9 bytes_invalid=0 send_seq=2629080 receive_seq=2629080 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998852 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.3 Orange_Pi: temp=51.6 print_time=243855.836 buffer_time=9.938 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.42 cputime=5490.175 memavail=3271600
+Stats 240555.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82959817 bytes_read=80591431 bytes_retransmit=9 bytes_invalid=0 send_seq=2629088 receive_seq=2629088 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998851 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243855.836 buffer_time=8.938 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.39 cputime=5490.188 memavail=3272308
+Stats 240556.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82959944 bytes_read=80591756 bytes_retransmit=9 bytes_invalid=0 send_seq=2629096 receive_seq=2629096 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998849 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=53.1 print_time=243855.836 buffer_time=7.937 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.39 cputime=5490.201 memavail=3274448
+Stats 240557.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82960071 bytes_read=80592097 bytes_retransmit=9 bytes_invalid=0 send_seq=2629104 receive_seq=2629104 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998854 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243855.836 buffer_time=6.936 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.39 cputime=5490.214 memavail=3274444
+Stats 240558.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82960198 bytes_read=80592420 bytes_retransmit=9 bytes_invalid=0 send_seq=2629112 receive_seq=2629112 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998854 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.3 Orange_Pi: temp=53.1 print_time=243855.836 buffer_time=5.935 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.39 cputime=5490.234 memavail=3275052
+Stats 240559.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82960325 bytes_read=80592745 bytes_retransmit=9 bytes_invalid=0 send_seq=2629120 receive_seq=2629120 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998855 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243855.836 buffer_time=4.935 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.39 cputime=5490.259 memavail=3275332
+Stats 240560.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82960452 bytes_read=80593086 bytes_retransmit=9 bytes_invalid=0 send_seq=2629128 receive_seq=2629128 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998855 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=53.6 print_time=243855.836 buffer_time=3.934 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.35 cputime=5490.282 memavail=3276136
+Stats 240561.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82960579 bytes_read=80593395 bytes_retransmit=9 bytes_invalid=0 send_seq=2629136 receive_seq=2629136 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998855 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243855.836 buffer_time=2.934 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.35 cputime=5490.309 memavail=3276588
+Stats 240562.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82960706 bytes_read=80593734 bytes_retransmit=9 bytes_invalid=0 send_seq=2629144 receive_seq=2629144 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998856 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=53.6 print_time=243855.836 buffer_time=1.933 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.35 cputime=5490.333 memavail=3276436
+Stats 240563.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82960833 bytes_read=80594075 bytes_retransmit=9 bytes_invalid=0 send_seq=2629152 receive_seq=2629152 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=8 upcoming_bytes=0 freq=71998856 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.5 Orange_Pi: temp=52.6 print_time=243855.836 buffer_time=0.933 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.35 cputime=5490.358 memavail=3276952
+Stats 240564.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82961173 bytes_read=80594423 bytes_retransmit=9 bytes_invalid=0 send_seq=2629165 receive_seq=2629165 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998861 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243855.897 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.35 cputime=5490.389 memavail=3277488
+Stats 240565.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82961594 bytes_read=80595025 bytes_retransmit=9 bytes_invalid=0 send_seq=2629192 receive_seq=2629192 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998861 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243855.897 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.33 cputime=5490.430 memavail=3277460
+Stats 240566.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82962010 bytes_read=80595650 bytes_retransmit=9 bytes_invalid=0 send_seq=2629219 receive_seq=2629219 retransmit_seq=2 srtt=0.003 rttvar=0.001 rto=0.025 ready_bytes=6 upcoming_bytes=0 freq=71998861 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.3 Orange_Pi: temp=51.6 print_time=243855.897 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.33 cputime=5490.471 memavail=3277996
+Stats 240567.3: gcodein=0 mcu: mcu_awake=0.005 mcu_task_avg=0.000017 mcu_task_stddev=0.000008 bytes_write=82962424 bytes_read=80596227 bytes_retransmit=9 bytes_invalid=0 send_seq=2629246 receive_seq=2629246 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998861 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243855.897 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.33 cputime=5490.511 memavail=3277996
+Stats 240568.3: gcodein=0 mcu: mcu_awake=0.005 mcu_task_avg=0.000017 mcu_task_stddev=0.000008 bytes_write=82962832 bytes_read=80596805 bytes_retransmit=9 bytes_invalid=0 send_seq=2629273 receive_seq=2629273 retransmit_seq=2 srtt=0.003 rttvar=0.001 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998863 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243855.897 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.33 cputime=5490.549 memavail=3278500
+Stats 240569.3: gcodein=0 mcu: mcu_awake=0.005 mcu_task_avg=0.000017 mcu_task_stddev=0.000008 bytes_write=82963429 bytes_read=80597382 bytes_retransmit=9 bytes_invalid=0 send_seq=2629300 receive_seq=2629300 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998862 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.5 Orange_Pi: temp=52.6 print_time=243860.798 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.33 cputime=5490.589 memavail=3279008
+Stats 240570.3: gcodein=0 mcu: mcu_awake=0.005 mcu_task_avg=0.000017 mcu_task_stddev=0.000008 bytes_write=82963618 bytes_read=80597818 bytes_retransmit=9 bytes_invalid=0 send_seq=2629314 receive_seq=2629314 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998861 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.30 cputime=5490.617 memavail=3278784
+Stats 240571.3: gcodein=0 mcu: mcu_awake=0.005 mcu_task_avg=0.000017 mcu_task_stddev=0.000008 bytes_write=82963708 bytes_read=80598138 bytes_retransmit=9 bytes_invalid=0 send_seq=2629321 receive_seq=2629321 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998858 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.3 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.30 cputime=5490.639 memavail=3278092
+Stats 240572.3: gcodein=0 mcu: mcu_awake=0.005 mcu_task_avg=0.000017 mcu_task_stddev=0.000008 bytes_write=82963798 bytes_read=80598474 bytes_retransmit=9 bytes_invalid=0 send_seq=2629328 receive_seq=2629328 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998856 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.30 cputime=5490.666 memavail=3278344
+Stats 240573.3: gcodein=0 mcu: mcu_awake=0.004 mcu_task_avg=0.000016 mcu_task_stddev=0.000009 bytes_write=82963894 bytes_read=80598809 bytes_retransmit=9 bytes_invalid=0 send_seq=2629336 receive_seq=2629336 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998853 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.30 cputime=5490.689 memavail=3278564
+Stats 240574.3: gcodein=0 mcu: mcu_awake=0.004 mcu_task_avg=0.000016 mcu_task_stddev=0.000009 bytes_write=82963984 bytes_read=80599129 bytes_retransmit=9 bytes_invalid=0 send_seq=2629343 receive_seq=2629343 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998852 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.30 cputime=5490.710 memavail=3279100
+Stats 240575.3: gcodein=0 mcu: mcu_awake=0.004 mcu_task_avg=0.000016 mcu_task_stddev=0.000009 bytes_write=82964074 bytes_read=80599465 bytes_retransmit=9 bytes_invalid=0 send_seq=2629350 receive_seq=2629350 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998851 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.27 cputime=5490.732 memavail=3279104
+Stats 240576.3: gcodein=0 mcu: mcu_awake=0.004 mcu_task_avg=0.000016 mcu_task_stddev=0.000009 bytes_write=82964164 bytes_read=80599769 bytes_retransmit=9 bytes_invalid=0 send_seq=2629357 receive_seq=2629357 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998851 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.27 cputime=5490.752 memavail=3279356
+Stats 240577.3: gcodein=0 mcu: mcu_awake=0.004 mcu_task_avg=0.000016 mcu_task_stddev=0.000009 bytes_write=82964254 bytes_read=80600089 bytes_retransmit=9 bytes_invalid=0 send_seq=2629364 receive_seq=2629364 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998851 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.27 cputime=5490.774 memavail=3278860
+Stats 240578.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82964344 bytes_read=80600439 bytes_retransmit=9 bytes_invalid=0 send_seq=2629371 receive_seq=2629371 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998852 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.27 cputime=5490.799 memavail=3279220
+Stats 240579.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82964434 bytes_read=80600743 bytes_retransmit=9 bytes_invalid=0 send_seq=2629378 receive_seq=2629378 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998851 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.27 cputime=5490.820 memavail=3278744
+Stats 240580.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82964524 bytes_read=80601063 bytes_retransmit=9 bytes_invalid=0 send_seq=2629385 receive_seq=2629385 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998852 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.25 cputime=5490.842 memavail=3279164
+Stats 240581.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82964614 bytes_read=80601399 bytes_retransmit=9 bytes_invalid=0 send_seq=2629392 receive_seq=2629392 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998851 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.25 cputime=5490.864 memavail=3278468
+Stats 240582.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82964704 bytes_read=80601703 bytes_retransmit=9 bytes_invalid=0 send_seq=2629399 receive_seq=2629399 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998850 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.3 Orange_Pi: temp=53.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.25 cputime=5490.884 memavail=3278984
+Stats 240583.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82964794 bytes_read=80602037 bytes_retransmit=9 bytes_invalid=0 send_seq=2629406 receive_seq=2629406 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998850 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.3 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.25 cputime=5490.907 memavail=3279016
+Stats 240584.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82964884 bytes_read=80602373 bytes_retransmit=9 bytes_invalid=0 send_seq=2629413 receive_seq=2629413 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998850 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.5 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.25 cputime=5490.928 memavail=3279528
+Stats 240585.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82964974 bytes_read=80602677 bytes_retransmit=9 bytes_invalid=0 send_seq=2629420 receive_seq=2629420 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998853 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=53.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.23 cputime=5490.951 memavail=3279304
+Stats 240586.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82965064 bytes_read=80602997 bytes_retransmit=9 bytes_invalid=0 send_seq=2629427 receive_seq=2629427 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998854 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.23 cputime=5490.974 memavail=3279556
+Stats 240587.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82965154 bytes_read=80603333 bytes_retransmit=9 bytes_invalid=0 send_seq=2629434 receive_seq=2629434 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998853 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.23 cputime=5490.996 memavail=3279808
+Stats 240588.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82965244 bytes_read=80603651 bytes_retransmit=9 bytes_invalid=0 send_seq=2629441 receive_seq=2629441 retransmit_seq=2 srtt=0.002 rttvar=0.001 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998852 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.23 cputime=5491.017 memavail=3280320
+Stats 240589.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82965334 bytes_read=80603971 bytes_retransmit=9 bytes_invalid=0 send_seq=2629448 receive_seq=2629448 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998853 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.23 cputime=5491.039 memavail=3279816
+Stats 240590.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82965424 bytes_read=80604307 bytes_retransmit=9 bytes_invalid=0 send_seq=2629455 receive_seq=2629455 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998852 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=53.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.21 cputime=5491.061 memavail=3280016
+Stats 240591.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82965514 bytes_read=80604611 bytes_retransmit=9 bytes_invalid=0 send_seq=2629462 receive_seq=2629462 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998852 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.21 cputime=5491.083 memavail=3278464
+Stats 240592.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82965604 bytes_read=80604931 bytes_retransmit=9 bytes_invalid=0 send_seq=2629469 receive_seq=2629469 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998854 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.21 cputime=5491.104 memavail=3278716
+Stats 240593.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82965694 bytes_read=80605281 bytes_retransmit=9 bytes_invalid=0 send_seq=2629476 receive_seq=2629476 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998854 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.21 cputime=5491.125 memavail=3278980
+Stats 240594.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82965784 bytes_read=80605585 bytes_retransmit=9 bytes_invalid=0 send_seq=2629483 receive_seq=2629483 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998854 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.21 cputime=5491.146 memavail=3279148
+Stats 240595.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82965874 bytes_read=80605905 bytes_retransmit=9 bytes_invalid=0 send_seq=2629490 receive_seq=2629490 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998853 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.28 cputime=5491.167 memavail=3278904
+Stats 240596.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82965964 bytes_read=80606241 bytes_retransmit=9 bytes_invalid=0 send_seq=2629497 receive_seq=2629497 retransmit_seq=2 srtt=0.003 rttvar=0.001 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998852 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.28 cputime=5491.188 memavail=3278780
+Stats 240597.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82966054 bytes_read=80606545 bytes_retransmit=9 bytes_invalid=0 send_seq=2629504 receive_seq=2629504 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998852 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.28 cputime=5491.210 memavail=3279060
+Stats 240598.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82966144 bytes_read=80606879 bytes_retransmit=9 bytes_invalid=0 send_seq=2629511 receive_seq=2629511 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998851 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.28 cputime=5491.236 memavail=3279312
+Stats 240599.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82966234 bytes_read=80607215 bytes_retransmit=9 bytes_invalid=0 send_seq=2629518 receive_seq=2629518 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998850 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.28 cputime=5491.257 memavail=3280068
+Stats 240600.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82966324 bytes_read=80607519 bytes_retransmit=9 bytes_invalid=0 send_seq=2629525 receive_seq=2629525 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998850 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.3 Orange_Pi: temp=51.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.25 cputime=5491.278 memavail=3280068
+Stats 240601.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82966414 bytes_read=80607839 bytes_retransmit=9 bytes_invalid=0 send_seq=2629532 receive_seq=2629532 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998850 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.5 Orange_Pi: temp=51.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.25 cputime=5491.297 memavail=3277860
+Stats 240602.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82966504 bytes_read=80608175 bytes_retransmit=9 bytes_invalid=0 send_seq=2629539 receive_seq=2629539 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998853 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.25 cputime=5491.322 memavail=3278284
+Stats 240603.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82966594 bytes_read=80608493 bytes_retransmit=9 bytes_invalid=0 send_seq=2629546 receive_seq=2629546 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998851 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.25 cputime=5491.343 memavail=3278504
+Stats 240604.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82966684 bytes_read=80608813 bytes_retransmit=9 bytes_invalid=0 send_seq=2629553 receive_seq=2629553 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998856 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.25 cputime=5491.364 memavail=3279288
+Stats 240605.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82966774 bytes_read=80609149 bytes_retransmit=9 bytes_invalid=0 send_seq=2629560 receive_seq=2629560 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998855 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.39 cputime=5491.388 memavail=3271728
+Stats 240606.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82966864 bytes_read=80609453 bytes_retransmit=9 bytes_invalid=0 send_seq=2629567 receive_seq=2629567 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998852 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=53.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.39 cputime=5491.403 memavail=3272476
+Stats 240607.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82966954 bytes_read=80609789 bytes_retransmit=9 bytes_invalid=0 send_seq=2629574 receive_seq=2629574 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998849 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.5 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.39 cputime=5491.414 memavail=3273504
+Stats 240608.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82967044 bytes_read=80610123 bytes_retransmit=9 bytes_invalid=0 send_seq=2629581 receive_seq=2629581 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998847 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.5 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.39 cputime=5491.425 memavail=3274536
+Stats 240609.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82967134 bytes_read=80610427 bytes_retransmit=9 bytes_invalid=0 send_seq=2629588 receive_seq=2629588 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998845 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.39 cputime=5491.435 memavail=3275840
+Stats 240610.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82967224 bytes_read=80610763 bytes_retransmit=9 bytes_invalid=0 send_seq=2629595 receive_seq=2629595 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998843 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.5 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.36 cputime=5491.448 memavail=3276068
+Stats 240611.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82967314 bytes_read=80611083 bytes_retransmit=9 bytes_invalid=0 send_seq=2629602 receive_seq=2629602 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998842 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.36 cputime=5491.470 memavail=3277012
+Stats 240612.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82967404 bytes_read=80611387 bytes_retransmit=9 bytes_invalid=0 send_seq=2629609 receive_seq=2629609 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998842 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.36 cputime=5491.492 memavail=3277440
+Stats 240613.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82967494 bytes_read=80611737 bytes_retransmit=9 bytes_invalid=0 send_seq=2629616 receive_seq=2629616 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998841 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.36 cputime=5491.514 memavail=3277220
+Stats 240614.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82967584 bytes_read=80612057 bytes_retransmit=9 bytes_invalid=0 send_seq=2629623 receive_seq=2629623 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998841 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.36 cputime=5491.537 memavail=3277632
+Stats 240615.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82967674 bytes_read=80612361 bytes_retransmit=9 bytes_invalid=0 send_seq=2629630 receive_seq=2629630 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998841 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.33 cputime=5491.557 memavail=3277912
+Stats 240616.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82967764 bytes_read=80612697 bytes_retransmit=9 bytes_invalid=0 send_seq=2629637 receive_seq=2629637 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998841 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.33 cputime=5491.577 memavail=3277916
+Stats 240617.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82967854 bytes_read=80613017 bytes_retransmit=9 bytes_invalid=0 send_seq=2629644 receive_seq=2629644 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998840 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.33 cputime=5491.599 memavail=3278168
+Stats 240618.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82967944 bytes_read=80613335 bytes_retransmit=9 bytes_invalid=0 send_seq=2629651 receive_seq=2629651 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998840 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.33 cputime=5491.620 memavail=3278420
+Stats 240619.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82968034 bytes_read=80613671 bytes_retransmit=9 bytes_invalid=0 send_seq=2629658 receive_seq=2629658 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998840 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.33 cputime=5491.643 memavail=3278420
+Stats 240620.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82968124 bytes_read=80613991 bytes_retransmit=9 bytes_invalid=0 send_seq=2629665 receive_seq=2629665 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998839 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.31 cputime=5491.665 memavail=3278420
+Stats 240621.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82968214 bytes_read=80614295 bytes_retransmit=9 bytes_invalid=0 send_seq=2629672 receive_seq=2629672 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998838 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.5 Orange_Pi: temp=51.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.31 cputime=5491.687 memavail=3278168
+Stats 240622.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82968304 bytes_read=80614631 bytes_retransmit=9 bytes_invalid=0 send_seq=2629679 receive_seq=2629679 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998837 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.31 cputime=5491.708 memavail=3279060
+Stats 240623.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82968394 bytes_read=80614965 bytes_retransmit=9 bytes_invalid=0 send_seq=2629686 receive_seq=2629686 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998838 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.31 cputime=5491.730 memavail=3279064
+Stats 240624.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82968484 bytes_read=80615269 bytes_retransmit=9 bytes_invalid=0 send_seq=2629693 receive_seq=2629693 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998838 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.31 cputime=5491.752 memavail=3279568
+Stats 240625.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82968574 bytes_read=80615605 bytes_retransmit=9 bytes_invalid=0 send_seq=2629700 receive_seq=2629700 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998838 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.28 cputime=5491.773 memavail=3278560
+Stats 240626.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82968664 bytes_read=80615916 bytes_retransmit=9 bytes_invalid=0 send_seq=2629707 receive_seq=2629707 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998838 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=50.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.28 cputime=5491.795 memavail=3279064
+Stats 240627.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82968754 bytes_read=80616209 bytes_retransmit=9 bytes_invalid=0 send_seq=2629714 receive_seq=2629714 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998838 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=52.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=30.9 pwm=0.000 sysload=0.28 cputime=5491.817 memavail=3279072
+Stats 240628.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82968844 bytes_read=80616547 bytes_retransmit=9 bytes_invalid=0 send_seq=2629721 receive_seq=2629721 retransmit_seq=2 srtt=0.003 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998837 heater_bed: target=0 temp=29.9 pwm=0.000 mcu_temp: temp=42.4 Orange_Pi: temp=51.1 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.28 cputime=5491.840 memavail=3279576
+Stats 240629.3: gcodein=0 mcu: mcu_awake=0.002 mcu_task_avg=0.000014 mcu_task_stddev=0.000007 bytes_write=82968934 bytes_read=80616856 bytes_retransmit=9 bytes_invalid=0 send_seq=2629728 receive_seq=2629728 retransmit_seq=2 srtt=0.002 rttvar=0.000 rto=0.025 ready_bytes=0 upcoming_bytes=0 freq=71998837 heater_bed: target=0 temp=29.8 pwm=0.000 mcu_temp: temp=42.5 Orange_Pi: temp=51.6 print_time=243861.262 buffer_time=0.000 print_stall=1 extruder: target=0 temp=31.0 pwm=0.000 sysload=0.28 cputime=5491.861 memavail=3280076
